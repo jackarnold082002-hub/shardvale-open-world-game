@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>SHARDVALE — a tiny open world</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b0e1a;height:100%;overflow:hidden;font-family:Georgia,'Times New Roman',serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at center,#1a2138 0%,#0b0e1a 70%);}
+  #game{border:2px solid #3a4568;border-radius:6px;box-shadow:0 0 60px rgba(80,120,255,.25);background:#000;max-width:98vw;max-height:96vh;}
+  #hint{position:fixed;bottom:8px;left:0;right:0;text-align:center;color:#5f6f9d;font-size:12px;letter-spacing:.08em;pointer-events:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="600"></canvas></div>
+<div id="hint">WASD / Arrows — move &nbsp;•&nbsp; E — talk / interact &nbsp;•&nbsp; SPACE — sword &nbsp;•&nbsp; M — map &nbsp;•&nbsp; P — pause</div>
+<script>
+"use strict";
+/* ============================================================
+   SHARDVALE — a complete tiny open-world adventure.
+   Procedurally generated world (seeded), 5 villages, NPCs with
+   dialogue, a full quest loop, collectibles, enemies, day/night
+   cycle, minimap + full map, and localStorage saves.
+   Plays entirely offline from this single file.
+   ============================================================ */
+const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+const VW = 960, VH = 600, TILE = 32;
+
+/* ---------- seeded RNG + value noise ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+const WORLD_SEED = 20261226;
+const rng = mulberry32(WORLD_SEED);
+function hash2(x,y){let h=Math.sin(x*127.1+y*311.7+WORLD_SEED*0.13)*43758.5453;return h-Math.floor(h);}
+function smooth(t){return t*t*(3-2*t);}
+function vnoise(x,y){
+  const xi=Math.floor(x), yi=Math.floor(y), xf=x-xi, yf=y-yi;
+  const a=hash2(xi,yi), b=hash2(xi+1,yi), c=hash2(xi,yi+1), d=hash2(xi+1,yi+1);
+  const u=smooth(xf), v=smooth(yf);
+  return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v;
+}
+function fbm(x,y,oct){let s=0,amp=0.5,f=1;for(let i=0;i<oct;i++){s+=amp*vnoise(x*f,y*f);amp*=0.5;f*=2;}return s;}
+
+/* ---------- world generation ---------- */
+const W = 260, H = 260;               // world size in tiles
+const T = { DEEP:0, WATER:1, SAND:2, GRASS:3, MEADOW:4, FOREST:5, ROCK:6, SNOW:7, FLOOR:8, PATH:9 };
+const tiles = new Uint8Array(W*H);
+const treeAt = new Uint8Array(W*H);   // decorative solid trees on forest tiles
+function idx(x,y){return y*W+x;}
+function inB(x,y){return x>=0&&y>=0&&x<W&&y<H;}
+function tileAt(x,y){return inB(x,y)?tiles[idx(x,y)]:T.DEEP;}
+(function genWorld(){
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const nx=x/W-0.5, ny=y/H-0.5;
+    const dist=Math.sqrt(nx*nx+ny*ny)*2;                 // island falloff
+    let e=fbm(x*0.018,y*0.018,4) + (1-dist)*0.34 - 0.16;  // elevation
+    const m=fbm(x*0.03+100,y*0.03+100,3);                 // moisture
+    let t;
+    if(e<0.30)t=T.DEEP; else if(e<0.37)t=T.WATER; else if(e<0.41)t=T.SAND;
+    else if(e>0.86)t=T.SNOW; else if(e>0.76)t=T.ROCK;
+    else if(m>0.58)t=T.FOREST; else if(m>0.46)t=T.MEADOW; else t=T.GRASS;
+    tiles[idx(x,y)]=t;
+    if(t===T.FOREST && rng()<0.55) treeAt[idx(x,y)]=1;
+  }
+})();
+
+/* villages: find 5 pleasant grass spots spread across the island */
+const VILLAGE_NAMES=['Emberbrook','Thistledown','Gullmarsh','Stonehollow','Willowmere'];
+const villages=[];
+(function placeVillages(){
+  const spots=[[0.5,0.5],[0.28,0.3],[0.72,0.28],[0.3,0.72],[0.7,0.72]];
+  for(let i=0;i<spots.length;i++){
+    let bx=Math.floor(spots[i][0]*W), by=Math.floor(spots[i][1]*H), found=false;
+    outer:
+    for(let r=0;r<60;r++)for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){
+      const x=bx+dx,y=by+dy;
+      if(inB(x,y)&&[T.GRASS,T.MEADOW].includes(tileAt(x,y))&&[T.GRASS,T.MEADOW].includes(tileAt(x+4,y+4))){
+        bx=x;by=y;found=true;break outer;
+      }
+    }
+    if(!found)continue;
+    // flatten a plaza + paths
+    for(let y=by-2;y<by+7;y++)for(let x=bx-2;x<bx+9;x++){
+      if(!inB(x,y))continue;
+      const t=tileAt(x,y);
+      if(t===T.DEEP||t===T.WATER)continue;
+      tiles[idx(x,y)]=(x>=bx&&x<bx+7&&y>=by&&y<by+5)?T.FLOOR:T.PATH;
+      treeAt[idx(x,y)]=0;
+    }
+    // houses (solid blocks recorded as rects)
+    const houses=[];
+    const hpos=[[bx,by],[bx+4,by],[bx,by+3],[bx+4,by+3]];
+    for(const [hx,hy] of hpos){
+      houses.push({x:hx,y:hy,w:2,h:2});
+      for(let y=hy;y<hy+2;y++)for(let x=hx;x<hx+2;x++){tiles[idx(x,y)]=T.FLOOR;treeAt[idx(x,y)]=0;}
+    }
+    villages.push({name:VILLAGE_NAMES[i],x:bx,y:by,houses});
+  }
+})();
+
+/* roads: simple L-paths of PATH tiles between village plazas */
+(function roads(){
+  for(let i=1;i<villages.length;i++){
+    let x=villages[0].x+3, y=villages[0].y+2;
+    const tx=villages[i].x+3, ty=villages[i].y+2;
+    const carve=(x,y)=>{if(inB(x,y)&&tileAt(x,y)!==T.DEEP&&tileAt(x,y)!==T.WATER&&tileAt(x,y)!==T.FLOOR){tiles[idx(x,y)]=T.PATH;treeAt[idx(x,y)]=0;}};
+    while(x!==tx){carve(x,y);x+=Math.sign(tx-x);}
+    while(y!==ty){carve(x,y);y+=Math.sign(ty-y);}
+    carve(x,y);
+  }
+})();
+
+/* ---------- NPCs ---------- */
+const NPC_DEFS=[
+  {v:0,name:'Elder Mira',color:'#e8c15a',role:'elder',lines:["Ah… a traveller with kind eyes. I am Mira, elder of Emberbrook.","Long ago the Valeheart — a great star-stone — shattered into TWELVE shards and fell across the island.","Without it, the nights grow longer and the wilds bolder. The shards still glow, child. You can find them."]},
+  {v:0,name:'Bram the Baker',color:'#c97b4a',role:'folk',lines:["Mind the slimes past the treeline, friend. They jiggle with malice.","My ovens have baked for three villages. Roads make neighbours, I say."]},
+  {v:0,name:'Little Wren',color:'#7fc97b',role:'kid',lines:["I saw a shiny star-bit by the lake! It sparkled like a fish's dream.","When I grow up I'll explore the WHOLE island. Even the snowy bit."]},
+  {v:1,name:'Fisher Tomas',color:'#5a9bd8',role:'folk',lines:["Gullmarsh fish fear nothing. Shame their fisherman fears slimes.","A shard fell in the shallows east of here once. Glowed right through the water."]},
+  {v:1,name:'Odette',color:'#b48ad8',role:'folk',lines:["I keep the lamps of Thistledown. A lit village is a brave village.","They say the shards hum when the moon is up. Listen for them."]},
+  {v:2,name:'Smith Haldor',color:'#9a9a9a',role:'folk',lines:["Stonehollow steel, best on the island. Your little sword? Adequate. Barely.","Bring me no shards — bring me word the roads are safe. That's payment enough."]},
+  {v:2,name:'Sister Ansel',color:'#d8d3c3',role:'folk',lines:["The Valeheart kept the seasons gentle. Restore it, and spring returns early.","Every shard you carry makes the dark a little less certain of itself."]},
+  {v:3,name:'Old Fenwick',color:'#8a6f4d',role:'folk',lines:["I mapped this island when your grands were young. It's bigger than it looks.","Snow peaks in the far heights — a shard likes a high place, mark me."]},
+  {v:3,name:'Pippa',color:'#e88ab0',role:'kid',lines:["A slime ate my sandwich. My SANDWICH. Avenge it, hero!","Willowmere has the best puddles. That's a fact, not an opinion."]},
+  {v:4,name:'Captain Ysolde',color:'#d85a5a',role:'folk',lines:["Retired from the sea, not from sense. Travel by day; the wilds wake at dusk.","Twelve shards, one island, one stubborn traveller. I like those odds."]},
+  {v:4,name:'Gardener Moss',color:'#6a9a5b',role:'folk',lines:["Everything returns to the soil, except star-stone. That returns to the sky.","Check the deep forest clearings. Shards love a quiet landing."]},
+];
+const npcs=[];
+for(const d of NPC_DEFS){
+  const v=villages[d.v]; if(!v)continue;
+  npcs.push({...d, x:(v.x+3)*TILE, y:(v.y+5)*TILE, hx:(v.x+3)*TILE, hy:(v.y+5)*TILE,
+             dir:1, t:rng()*4, phrase:0});
+}
+
+/* ---------- star shards (collectibles) ---------- */
+const SHARD_TOTAL=12;
+const shards=[];
+(function placeShards(){
+  let tries=0;
+  while(shards.length<SHARD_TOTAL && tries<20000){
+    tries++;
+    const x=4+Math.floor(rng()*(W-8)), y=4+Math.floor(rng()*(H-8));
+    const t=tileAt(x,y);
+    if(t===T.DEEP||t===T.WATER||t===T.FLOOR)continue;
+    if(villages.some(v=>Math.abs(v.x-x)<8&&Math.abs(v.y-y)<8))continue;
+    if(shards.some(s=>Math.abs(s.x-x)<14&&Math.abs(s.y-y)<14))continue;
+    shards.push({x:x*TILE+16,y:y*TILE+16,got:false,ph:rng()*6.28});
+  }
+})();
+
+/* ---------- slimes (enemies) ---------- */
+const slimes=[];
+(function placeSlimes(){
+  let tries=0;
+  while(slimes.length<46 && tries<20000){
+    tries++;
+    const x=4+Math.floor(rng()*(W-8)), y=4+Math.floor(rng()*(H-8));
+    const t=tileAt(x,y);
+    if(![T.GRASS,T.MEADOW,T.FOREST,T.SAND].includes(t))continue;
+    if(villages.some(v=>Math.abs(v.x-x)<9&&Math.abs(v.y-y)<9))continue;
+    slimes.push({x:x*TILE+16,y:y*TILE+16,hp:2,alive:true,hop:rng()*6.28,hitT:0,respawn:0});
+  }
+})();
+
+/* ---------- game state ---------- */
+const SAVE_KEY='shardvale-save-v1';
+let state=null;
+function newGame(){
+  const v=villages[0];
+  return {
+    px:(v.x+3)*TILE, py:(v.y+6)*TILE, dir:'down', hp:6, maxhp:6,
+    shardsGot:0, quest:0,           // 0 = not started, 1 = collecting, 2 = done
+    tod:0.32,                        // time of day 0..1 (0.25 = dawn)
+    day:1, playSec:0, kills:0, won:false, startedAt:Date.now()
+  };
+}
+function save(){
+  if(!state)return;
+  const data={...state, shardFlags:shards.map(s=>s.got)};
+  try{localStorage.setItem(SAVE_KEY,JSON.stringify(data));}catch(e){}
+}
+function load(){
+  try{
+    const raw=localStorage.getItem(SAVE_KEY); if(!raw)return false;
+    const d=JSON.parse(raw); state={...newGame(),...d};
+    if(d.shardFlags)d.shardFlags.forEach((g,i)=>{if(shards[i])shards[i].got=g;});
+    return true;
+  }catch(e){return false;}
+}
+function hasSave(){try{return !!localStorage.getItem(SAVE_KEY);}catch(e){return false;}}
+
+/* ---------- helpers ---------- */
+function solid(tx,ty){
+  const t=tileAt(tx,ty);
+  if(t===T.DEEP||t===T.WATER||t===T.SNOW||t===T.ROCK)return true;
+  if(treeAt[idx(tx,ty)])return true;
+  for(const v of villages)for(const h of v.houses)
+    if(tx>=h.x&&tx<h.x+h.w&&ty>=h.y&&ty<h.y+h.h)return true;
+  return false;
+}
+function boxHitsWorld(x,y){
+  const r=10;
+  const pts=[[x-r,y-r],[x+r,y-r],[x-r,y+r],[x+r,y+r],[x-r,y+6],[x+r,y+6]];
+  return pts.some(([px,py])=>solid(Math.floor(px/TILE),Math.floor(py/TILE)));
+}
+function dist2(ax,ay,bx,by){const dx=ax-bx,dy=ay-by;return dx*dx+dy*dy;}
+/* ---------- input ---------- */
+const keys={};
+let mode='title';           // title | play | dialogue | pause | map | won
+let dlg=null;               // {npc, lines, i}
+let swingT=0, hurtT=0, msgT=0, msgText='';
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  keys[k]=true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)||e.key===' ')e.preventDefault();
+  if(mode==='title'){
+    if(k==='n'){state=newGame();shards.forEach(s=>s.got=false);slimes.forEach(s=>{s.alive=true;s.hp=2;});mode='play';}
+    else if(k==='c'&&hasSave()){if(load())mode='play';}
+    return;
+  }
+  if(mode==='dialogue'){
+    if(k==='e'||k===' '||k==='enter'){advanceDlg();}
+    return;
+  }
+  if(k==='p'||k==='escape'){mode=(mode==='pause')?'play':'pause';return;}
+  if(k==='m'){mode=(mode==='map')?'play':'map';return;}
+  if(mode!=='play')return;
+  if(k==='e')tryTalk();
+  if(e.key===' '&&swingT<=0){swingT=0.28;}
+});
+addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
+function showMsg(t,sec){msgText=t;msgT=sec||2.6;}
+
+/* ---------- dialogue / quest ---------- */
+function nearestNPC(){
+  let best=null,bd=52*52;
+  for(const n of npcs){const d=dist2(state.px,state.py,n.x,n.y);if(d<bd){bd=d;best=n;}}
+  return best;
+}
+function tryTalk(){
+  const n=nearestNPC(); if(!n)return;
+  let lines;
+  if(n.role==='elder'){
+    if(state.quest===0){
+      lines=[...n.lines,"Will you gather the twelve shards and bring them to me, traveller?"];
+    }else if(state.quest===1&&state.shardsGot<SHARD_TOTAL){
+      lines=[`You carry ${state.shardsGot} of the twelve shards. The others still wait — by lakes, in deep woods, on high snow.`,"Trust the minimap, and travel the roads between villages. Come back when your pouch is full of starlight."];
+    }else if(state.quest===1){
+      lines=["Twelve… twelve! Oh, child, look at them sing!","Place them in the plaza circle — quickly, before the dark remembers to be afraid!"];
+    }else{
+      lines=["The Valeheart burns bright again, and Emberbrook sleeps easy. All thanks to you.","Stay for supper. Bram has outdone himself, and Wren has drawn you a map of her puddles."];
+    }
+  }else{
+    lines=[n.lines[n.phrase % n.lines.length]];
+    n.phrase++;
+    if(state.quest===1&&n.role==='folk'&&shards.some(s=>!s.got)){
+      const s=shards.find(s=>!s.got);
+      const dx=s.x-state.px, dy=s.y-state.py;
+      const dir=(Math.abs(dx)>Math.abs(dy))?(dx>0?'east':'west'):(dy>0?'south':'north');
+      lines.push(`(Psst — my bones say an unclaimed shard glimmers far to the ${dir} of here.)`);
+    }
+  }
+  dlg={npc:n,lines,i:0}; mode='dialogue';
+}
+function advanceDlg(){
+  dlg.i++;
+  if(dlg.i>=dlg.lines.length){
+    const wasElder=dlg.npc.role==='elder';
+    dlg=null; mode='play';
+    if(wasElder&&state.quest===0){state.quest=1;showMsg('Quest started: gather the 12 Star Shards',3.4);}
+    else if(wasElder&&state.quest===1&&state.shardsGot>=SHARD_TOTAL){completeQuest();}
+    save();
+  }
+}
+function completeQuest(){
+  state.quest=2; state.won=true; state.hp=state.maxhp;
+  showMsg('The Valeheart is restored!',4);
+  setTimeout(()=>{if(state.quest===2)mode='won';},900);
+  save();
+}
+
+/* ---------- update ---------- */
+let last=performance.now(), autosaveT=0;
+function update(dt){
+  if(mode!=='play'&&mode!=='dialogue')return;
+  state.playSec+=dt;
+  // day/night: full cycle = 240s
+  state.tod=(state.tod+dt/240)%1;
+  if(state.tod<0.02&&state._todPrev>0.9){state.day++;}
+  state._todPrev=state.tod;
+  if(msgT>0)msgT-=dt;
+  if(hurtT>0)hurtT-=dt;
+  autosaveT+=dt; if(autosaveT>5){autosaveT=0;save();}
+
+  if(mode==='play'){
+    let dx=0,dy=0;
+    if(keys['w']||keys['arrowup']){dy-=1;state.dir='up';}
+    if(keys['s']||keys['arrowdown']){dy+=1;state.dir='down';}
+    if(keys['a']||keys['arrowleft']){dx-=1;state.dir='left';}
+    if(keys['d']||keys['arrowright']){dx+=1;state.dir='right';}
+    if(dx&&dy){dx*=0.7071;dy*=0.7071;}
+    const night=state.tod>0.78||state.tod<0.2;
+    const spd=(night?132:150);
+    if(dx&&!boxHitsWorld(state.px+dx*spd*dt,state.py))state.px+=dx*spd*dt;
+    if(dy&&!boxHitsWorld(state.px,state.py+dy*spd*dt))state.py+=dy*spd*dt;
+    state.px=Math.max(20,Math.min(W*TILE-20,state.px));
+    state.py=Math.max(20,Math.min(H*TILE-20,state.py));
+    state.moving=!!(dx||dy);
+    state.walkPh=(state.walkPh||0)+(state.moving?dt*10:0);
+    if(swingT>0){
+      if(!state._swung){ // apply hit once at swing start
+        state._swung=true;
+        const fx=state.px+(state.dir==='left'?-26:state.dir==='right'?26:0);
+        const fy=state.py+(state.dir==='up'?-26:state.dir==='down'?26:0);
+        for(const s of slimes){
+          if(s.alive&&dist2(fx,fy,s.x,s.y)<40*40){
+            s.hp--; s.hitT=0.25;
+            const kb=Math.atan2(s.y-state.py,s.x-state.px);
+            if(!boxHitsWorld(s.x+Math.cos(kb)*22,s.y+Math.sin(kb)*22)){s.x+=Math.cos(kb)*22;s.y+=Math.sin(kb)*22;}
+            if(s.hp<=0){s.alive=false;s.respawn=45;state.kills++;showMsg('Slime splatted! ('+state.kills+' total)',1.2);}
+          }
+        }
+      }
+      swingT-=dt; if(swingT<=0)state._swung=false;
+    }
+    // shard pickup
+    for(const s of shards){
+      if(!s.got&&dist2(state.px,state.py,s.x,s.y)<24*24){
+        s.got=true; state.shardsGot++;
+        if(state.quest===0){showMsg('A Star Shard! An elder might know what it means… ('+state.shardsGot+'/12)',3);}
+        else showMsg('Star Shard collected! ('+state.shardsGot+'/12)',2.2);
+        if(state.shardsGot>=SHARD_TOTAL&&state.quest===1)showMsg('All 12 shards! Return to Elder Mira in Emberbrook!',4);
+        save();
+      }
+    }
+  }
+
+  // NPC wander (near home, gentle)
+  for(const n of npcs){
+    n.t-=dt;
+    if(n.t<=0){n.t=2+rng()*4;n.dir=rng()<0.5?-1:1;n.pause=rng()<0.4;}
+    if(!n.pause&&mode==='play'){
+      const nx=n.x+n.dir*14*dt;
+      if(Math.abs(nx-n.hx)<70&&!boxHitsWorld(nx,n.y))n.x=nx;
+      else n.dir*=-1;
+    }
+  }
+  // slimes AI
+  for(const s of slimes){
+    if(!s.alive){s.respawn-=dt;if(s.respawn<=0){s.alive=true;s.hp=2;}continue;}
+    if(s.hitT>0)s.hitT-=dt;
+    s.hop+=dt*4;
+    const d2=dist2(state.px,state.py,s.x,s.y);
+    const nightBoost=(state.tod>0.78||state.tod<0.2)?1.35:1;
+    if(d2<170*170&&d2>20*20){
+      const a=Math.atan2(state.py-s.y,state.px-s.x);
+      const sp=42*nightBoost*(0.7+0.3*Math.sin(s.hop));
+      const nx=s.x+Math.cos(a)*sp*dt, ny=s.y+Math.sin(a)*sp*dt;
+      if(!boxHitsWorld(nx,s.y))s.x=nx;
+      if(!boxHitsWorld(s.x,ny))s.y=ny;
+    }
+    if(d2<26*26&&hurtT<=0&&mode==='play'){
+      state.hp--; hurtT=0.9;
+      const kb=Math.atan2(state.py-s.y,state.px-s.x);
+      if(!boxHitsWorld(state.px+Math.cos(kb)*30,state.py+Math.sin(kb)*30)){state.px+=Math.cos(kb)*30;state.py+=Math.sin(kb)*30;}
+      if(state.hp<=0){
+        const v=villages[0];
+        state.px=(v.x+3)*TILE; state.py=(v.y+6)*TILE; state.hp=Math.ceil(state.maxhp/2);
+        showMsg('The village watch found you and dragged you home. Rest up!',3.4);
+        save();
+      } else showMsg('Ouch! Slime bump! ('+state.hp+' hearts left)',1.4);
+    }
+  }
+}
+/* ---------- rendering ---------- */
+const TILE_COLORS={
+  [T.DEEP]:'#1d3a6e',[T.WATER]:'#2e63b8',[T.SAND]:'#e0cd8f',[T.GRASS]:'#5da24a',
+  [T.MEADOW]:'#79b657',[T.FOREST]:'#3f7d3a',[T.ROCK]:'#8d8578',[T.SNOW]:'#eef2f5',
+  [T.FLOOR]:'#b8a888',[T.PATH]:'#c9b489'
+};
+function drawTile(x,y,sx,sy){
+  const t=tileAt(x,y);
+  const v=hash2(x*3,y*3)*0.08-0.04;
+  ctx.fillStyle=TILE_COLORS[t];
+  ctx.fillRect(sx,sy,TILE,TILE);
+  ctx.globalAlpha=Math.abs(v)*2.2; ctx.fillStyle=v>0?'#ffffff':'#000000';
+  ctx.fillRect(sx,sy,TILE,TILE); ctx.globalAlpha=1;
+  if(t===T.WATER||t===T.DEEP){ // sparkle
+    ctx.fillStyle='rgba(255,255,255,0.20)';
+    const off=(Math.floor(perf*0.5)+x+y)%4;
+    ctx.fillRect(sx+6+off*5,sy+10+((x*7+y)%3)*5,7,2);
+  }
+  if(t===T.MEADOW){ctx.fillStyle='#a8d47e';ctx.fillRect(sx+6,sy+20,3,6);ctx.fillRect(sx+22,sy+8,3,6);ctx.fillStyle='#e8e27a';ctx.fillRect(sx+6,sy+17,3,3);ctx.fillRect(sx+22,sy+5,3,3);}
+  if(t===T.FOREST&&!treeAt[idx(x,y)]){ctx.fillStyle='#356b31';ctx.fillRect(sx+8,sy+8,16,16);}
+  if(t===T.ROCK){ctx.fillStyle='#6f695e';ctx.beginPath();ctx.moveTo(sx+6,sy+26);ctx.lineTo(sx+16,sy+10);ctx.lineTo(sx+27,sy+26);ctx.fill();}
+  if(t===T.SNOW){ctx.fillStyle='#ffffff';ctx.beginPath();ctx.moveTo(sx+4,sy+26);ctx.lineTo(sx+16,sy+8);ctx.lineTo(sx+28,sy+26);ctx.fill();ctx.fillStyle='#dfe9ef';ctx.fillRect(sx+13,sy+6,6,5);}
+  if(treeAt[idx(x,y)]){
+    ctx.fillStyle='#5b4028';ctx.fillRect(sx+14,sy+20,4,10);
+    ctx.fillStyle='#2c6128';ctx.beginPath();ctx.arc(sx+16,sy+14,12,0,6.29);ctx.fill();
+    ctx.fillStyle='#38803a';ctx.beginPath();ctx.arc(sx+11,sy+10,7,0,6.29);ctx.fill();
+  }
+}
+function drawHouse(h,camX,camY){
+  const sx=h.x*TILE-camX, sy=h.y*TILE-camY, w=h.w*TILE, hh=h.h*TILE;
+  if(sx<-w||sy<-hh||sx>VW||sy>VH)return;
+  ctx.fillStyle='#8a6a44';ctx.fillRect(sx,sy+10,w,hh-10);           // walls
+  ctx.fillStyle='#a5825c';ctx.fillRect(sx+4,sy+16,w-8,hh-20);
+  ctx.fillStyle='#6e3b2a';ctx.beginPath();                          // roof
+  ctx.moveTo(sx-5,sy+14);ctx.lineTo(sx+w/2,sy-8);ctx.lineTo(sx+w+5,sy+14);ctx.fill();
+  ctx.fillStyle='#4a2f1d';ctx.fillRect(sx+w/2-7,sy+hh-24,14,24);    // door
+  ctx.fillStyle='#ffd873';ctx.fillRect(sx+8,sy+22,10,10);ctx.fillRect(sx+w-18,sy+22,10,10); // windows
+  ctx.strokeStyle='rgba(0,0,0,0.25)';ctx.strokeRect(sx+8.5,sy+22.5,10,10);ctx.strokeRect(sx+w-17.5,sy+22.5,10,10);
+}
+function drawPerson(x,y,color,isPlayer,walkPh,dirName){
+  const bob=isPlayer&&state.moving?Math.sin(walkPh)*2:Math.sin(perf*2+x)*0.8;
+  ctx.fillStyle='rgba(0,0,0,0.25)';ctx.beginPath();ctx.ellipse(x,y+13,10,4,0,0,6.29);ctx.fill();
+  ctx.fillStyle='#31456e';ctx.fillRect(x-7,y+2+bob*0.3,14,12);      // legs/coat
+  ctx.fillStyle=color;ctx.fillRect(x-8,y-8+bob*0.3,16,12);          // torso
+  ctx.fillStyle='#f0c8a0';ctx.beginPath();ctx.arc(x,y-13+bob*0.3,7,0,6.29);ctx.fill(); // head
+  ctx.fillStyle='#4a3520';ctx.fillRect(x-7,y-19+bob*0.3,14,5);      // hair/hat brim
+  if(isPlayer){ctx.fillStyle='#ffd23e';ctx.fillRect(x-7,y-21+bob*0.3,14,3);} // hero band
+  ctx.fillStyle='#222';
+  const ex=dirName==='left'?-2:dirName==='right'?2:0;
+  ctx.fillRect(x-3+ex,y-14+bob*0.3,2,2);ctx.fillRect(x+2+ex,y-14+bob*0.3,2,2);
+}
+function drawSword(){
+  if(swingT<=0)return;
+  const p=1-swingT/0.28, ang0={up:-2.2,down:0.9,left:2.6,right:-0.6}[state.dir];
+  const ang=ang0+p*1.9;
+  ctx.save();ctx.translate(state.px-camX,state.py-camY);
+  ctx.rotate(ang);ctx.translate(20,0);
+  ctx.fillStyle='#d9dee6';ctx.fillRect(0,-2,20,4);
+  ctx.fillStyle='#8a6a2a';ctx.fillRect(-5,-3,5,6);
+  ctx.restore();
+}
+let perf=0, camX=0, camY=0;
+function draw(){
+  perf+=1/60;
+  ctx.fillStyle='#0b0e1a';ctx.fillRect(0,0,VW,VH);
+  if(!state){drawTitle();return;}
+  camX=Math.max(0,Math.min(W*TILE-VW,state.px-VW/2));
+  camY=Math.max(0,Math.min(H*TILE-VH,state.py-VH/2));
+  const x0=Math.floor(camX/TILE), y0=Math.floor(camY/TILE);
+  const x1=Math.min(W-1,x0+VW/TILE+1), y1=Math.min(H-1,y0+VH/TILE+1);
+  for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)drawTile(x,y,x*TILE-camX,y*TILE-camY);
+  for(const v of villages)for(const h of v.houses)drawHouse(h,camX,camY);
+  // shards
+  for(const s of shards){
+    if(s.got)continue;
+    const sx=s.x-camX, sy=s.y-camY+Math.sin(perf*3+s.ph)*3;
+    if(sx<-30||sy<-30||sx>VW+30||sy>VH+30)continue;
+    ctx.fillStyle='rgba(255,230,120,0.30)';ctx.beginPath();ctx.arc(sx,s.y-camY,15+Math.sin(perf*4+s.ph)*3,0,6.29);ctx.fill();
+    ctx.fillStyle='#ffe873';ctx.save();ctx.translate(sx,sy);ctx.rotate(perf+s.ph);
+    ctx.beginPath();for(let i=0;i<5;i++){const a=i*1.2566;ctx.lineTo(Math.cos(a)*10,Math.sin(a)*10);const a2=a+0.628;ctx.lineTo(Math.cos(a2)*4.5,Math.sin(a2)*4.5);}
+    ctx.closePath();ctx.fill();ctx.restore();
+  }
+  // slimes
+  for(const s of slimes){
+    if(!s.alive)continue;
+    const sx=s.x-camX, sy=s.y-camY;
+    if(sx<-30||sy<-30||sx>VW+30||sy>VH+30)continue;
+    const sq=1+Math.sin(s.hop)*0.12;
+    ctx.fillStyle='rgba(0,0,0,0.22)';ctx.beginPath();ctx.ellipse(sx,sy+11,11,4,0,0,6.29);ctx.fill();
+    ctx.fillStyle=s.hitT>0?'#ff8a8a':'#69c24f';
+    ctx.beginPath();ctx.ellipse(sx,sy+4,12*sq,10/sq,0,3.14,0);ctx.fill();
+    ctx.fillRect(sx-12*sq,sy+3,24*sq,8);
+    ctx.fillStyle='#12300f';ctx.fillRect(sx-5,sy-2,3,4);ctx.fillRect(sx+3,sy-2,3,4);
+    if(s.hp<2){ctx.fillStyle='#333';ctx.fillRect(sx-10,sy-16,20,3);ctx.fillStyle='#e5484d';ctx.fillRect(sx-10,sy-16,10,3);}
+  }
+  // NPCs + player (y-sorted-ish: npcs then player)
+  for(const n of npcs){
+    const sx=n.x-camX, sy=n.y-camY;
+    if(sx<-40||sy<-40||sx>VW+40||sy>VH+40)continue;
+    drawPerson(sx,sy,n.color,false,0,'down');
+    ctx.font='11px Georgia';ctx.textAlign='center';
+    ctx.fillStyle='rgba(0,0,0,0.55)';const wdt=ctx.measureText(n.name).width+10;
+    ctx.fillRect(sx-wdt/2,sy-38,wdt,14);
+    ctx.fillStyle='#ffe9a8';ctx.fillText(n.name,sx,sy-27);
+  }
+  drawPerson(state.px-camX,state.py-camY,'#b8433a',true,state.walkPh||0,state.dir);
+  drawSword();
+  // "talk" prompt
+  if(mode==='play'&&nearestNPC()){
+    ctx.font='bold 13px Georgia';ctx.textAlign='center';
+    ctx.fillStyle='rgba(0,0,0,0.6)';ctx.fillRect(state.px-camX-52,state.py-camY-58,104,20);
+    ctx.fillStyle='#fff';ctx.fillText('Press E to talk',state.px-camX,state.py-camY-44);
+  }
+  drawNight(); drawHUD();
+  if(mode==='dialogue'&&dlg)drawDialogue();
+  if(mode==='pause')drawPause();
+  if(mode==='map')drawBigMap();
+  if(mode==='won')drawWon();
+  if(mode==='title')drawTitle();
+}
+function darkness(){
+  const t=state.tod;
+  if(t<0.22)return 0.72; if(t<0.30)return 0.72-(t-0.22)/0.08*0.72;
+  if(t<0.70)return 0; if(t<0.80)return (t-0.70)/0.10*0.72;
+  return 0.72;
+}
+function drawNight(){
+  const d=darkness(); if(d<=0.01)return;
+  ctx.fillStyle=`rgba(8,10,40,${d})`;ctx.fillRect(0,0,VW,VH);
+  // warm light pools around villages & player
+  ctx.save();ctx.globalCompositeOperation='lighter';
+  const glow=(x,y,r,a)=>{const g=ctx.createRadialGradient(x,y,4,x,y,r);g.addColorStop(0,`rgba(255,190,90,${a})`);g.addColorStop(1,'rgba(255,190,90,0)');ctx.fillStyle=g;ctx.fillRect(x-r,y-r,r*2,r*2);};
+  for(const v of villages)glow((v.x+3)*TILE-camX,(v.y+2)*TILE-camY,120,0.20*d+0.05);
+  glow(state.px-camX,state.py-camY,86,0.16);
+  for(const s of shards)if(!s.got)glow(s.x-camX,s.y-camY,40,0.25);
+  ctx.restore();
+}
+function heart(x,y,full){
+  ctx.fillStyle=full?'#e5484d':'rgba(255,255,255,0.18)';
+  ctx.beginPath();ctx.moveTo(x,y+4);
+  ctx.bezierCurveTo(x-9,y-4,x-3,y-11,x,y-5);
+  ctx.bezierCurveTo(x+3,y-11,x+9,y-4,x,y+4);ctx.fill();
+}
+function drawHUD(){
+  if(mode==='title')return;
+  ctx.textAlign='left';
+  for(let i=0;i<state.maxhp/2;i++)heart(26+i*24,26,i<state.hp/2);
+  ctx.font='bold 15px Georgia';ctx.fillStyle='#ffe873';
+  ctx.strokeStyle='rgba(0,0,0,0.6)';ctx.lineWidth=3;
+  const st=`★ ${state.shardsGot} / ${SHARD_TOTAL}`;
+  ctx.strokeText(st,16,58);ctx.fillText(st,16,58);
+  const todH=Math.floor(state.tod*24), todM=Math.floor((state.tod*24-todH)*60);
+  const clock=`Day ${state.day} — ${String(todH).padStart(2,'0')}:${String(todM).padStart(2,'0')}`;
+  ctx.fillStyle='#dfe8ff';ctx.strokeText(clock,16,80);ctx.fillText(clock,16,80);
+  const q=state.quest===0?'Find someone wise in Emberbrook':state.quest===1?`Gather Star Shards (${state.shardsGot}/12) — return to Elder Mira`:'The Valeheart is restored ✦';
+  ctx.font='13px Georgia';ctx.fillStyle='rgba(230,238,255,0.92)';
+  ctx.strokeText('Quest: '+q,16,100);ctx.fillText('Quest: '+q,16,100);
+  drawMinimap();
+  if(msgT>0&&msgText){
+    ctx.font='bold 16px Georgia';ctx.textAlign='center';
+    const wdt=ctx.measureText(msgText).width+34;
+    ctx.fillStyle='rgba(10,12,26,0.82)';ctx.fillRect(VW/2-wdt/2,VH-64,wdt,34);
+    ctx.strokeStyle='#ffd23e';ctx.lineWidth=1;ctx.strokeRect(VW/2-wdt/2,VH-64,wdt,34);
+    ctx.fillStyle='#ffeeb0';ctx.fillText(msgText,VW/2,VH-42);
+  }
+}
+function drawMinimap(){
+  const S=3, MW2=W/S|0, MH2=H/S|0, ox=VW-MW2-14, oy=14;
+  ctx.fillStyle='rgba(6,8,18,0.78)';ctx.fillRect(ox-4,oy-4,MW2+8,MH2+8);
+  for(let y=0;y<MH2;y++)for(let x=0;x<MW2;x++){
+    ctx.fillStyle=TILE_COLORS[tileAt(x*S,y*S)];
+    ctx.fillRect(ox+x,oy+y,1,1);
+  }
+  ctx.fillStyle='#ffd23e';
+  for(const v of villages)ctx.fillRect(ox+(v.x+3)/S-1,oy+(v.y+2)/S-1,3,3);
+  if(Math.floor(perf*2)%2===0){ctx.fillStyle='#fff3b0';for(const s of shards)if(!s.got)ctx.fillRect(ox+s.x/TILE/S-1,oy+s.y/TILE/S-1,2,2);}
+  ctx.fillStyle='#ff5252';ctx.fillRect(ox+state.px/TILE/S-2,oy+state.py/TILE/S-2,4,4);
+  ctx.strokeStyle='#8fa3d9';ctx.strokeRect(ox-4.5,oy-4.5,MW2+9,MH2+9);
+}
+function drawBigMap(){
+  ctx.fillStyle='rgba(5,6,14,0.92)';ctx.fillRect(0,0,VW,VH);
+  const S=2.1, MW2=Math.floor(W/S), MH2=Math.floor(H/S), ox=(VW-MW2)/2, oy=(VH-MH2)/2;
+  for(let y=0;y<MH2;y++)for(let x=0;x<MW2;x++){ctx.fillStyle=TILE_COLORS[tileAt(Math.floor(x*S),Math.floor(y*S))];ctx.fillRect(ox+x,oy+y,1,1);}
+  ctx.font='12px Georgia';ctx.textAlign='center';
+  for(const v of villages){
+    const vx=ox+(v.x+3)/S, vy=oy+(v.y+2)/S;
+    ctx.fillStyle='#ffd23e';ctx.fillRect(vx-2,vy-2,4,4);
+    ctx.fillStyle='#fff';ctx.fillText(v.name,vx,vy-8);
+  }
+  ctx.fillStyle='#fff3b0';for(const s of shards)if(!s.got)ctx.fillRect(ox+s.x/TILE/S-1,oy+s.y/TILE/S-1,3,3);
+  ctx.fillStyle='#ff5252';ctx.fillRect(ox+state.px/TILE/S-3,oy+state.py/TILE/S-3,6,6);
+  ctx.fillStyle='#dfe8ff';ctx.font='bold 18px Georgia';
+  ctx.fillText('— THE ISLE OF SHARDVALE —  (M to close)',VW/2,34);
+  ctx.font='13px Georgia';ctx.fillText('Gold squares: villages • Pale stars: unclaimed shards • Red: you',VW/2,VH-16);
+}
+function panel(x,y,w,h){
+  ctx.fillStyle='rgba(12,14,28,0.94)';ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle='#ffd23e';ctx.lineWidth=2;ctx.strokeRect(x,y,w,h);
+}
+function drawDialogue(){
+  const w=VW-120,h=118,x=60,y=VH-h-18;
+  panel(x,y,w,h);
+  ctx.textAlign='left';ctx.font='bold 16px Georgia';ctx.fillStyle='#ffd23e';
+  ctx.fillText(dlg.npc.name,x+20,y+28);
+  ctx.font='16px Georgia';ctx.fillStyle='#f2f4ff';
+  wrapText(dlg.lines[dlg.i],x+20,y+56,w-40,21);
+  ctx.font='12px Georgia';ctx.fillStyle='#9fb2dd';ctx.textAlign='right';
+  ctx.fillText('E ▸',x+w-16,y+h-12);
+}
+function wrapText(text,x,y,maxW,lh){
+  const words=text.split(' ');let line='',yy=y;
+  for(const wd of words){
+    const test=line?line+' '+wd:wd;
+    if(ctx.measureText(test).width>maxW&&line){ctx.fillText(line,x,yy);line=wd;yy+=lh;}
+    else line=test;
+  }
+  if(line)ctx.fillText(line,x,yy);
+}
+function drawPause(){
+  ctx.fillStyle='rgba(5,6,14,0.7)';ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';ctx.fillStyle='#ffe873';ctx.font='bold 34px Georgia';
+  ctx.fillText('PAUSED',VW/2,VH/2-30);
+  ctx.fillStyle='#dfe8ff';ctx.font='16px Georgia';
+  ctx.fillText('P — resume • M — map • Progress auto-saves',VW/2,VH/2+6);
+  ctx.fillText(`Shards ${state.shardsGot}/12 • Slimes splatted ${state.kills} • Day ${state.day}`,VW/2,VH/2+32);
+}
+function drawWon(){
+  ctx.fillStyle='rgba(5,6,20,0.82)';ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffe873';ctx.font='bold 40px Georgia';
+  ctx.fillText('✦ THE VALEHEART SHINES AGAIN ✦',VW/2,180);
+  ctx.fillStyle='#f2f4ff';ctx.font='18px Georgia';
+  const mins=Math.floor(state.playSec/60), secs=Math.floor(state.playSec%60);
+  ctx.fillText('You gathered all twelve Star Shards and restored the island\'s heart.',VW/2,240);
+  ctx.fillText(`Days taken: ${state.day} • Time: ${mins}m ${secs}s • Slimes splatted: ${state.kills}`,VW/2,276);
+  ctx.font='15px Georgia';ctx.fillStyle='#9fb2dd';
+  ctx.fillText('The island remains open — roam it as long as you like. Press P to keep playing.',VW/2,330);
+  ctx.fillText('Press N on the title screen for a fresh adventure.',VW/2,356);
+}
+function drawTitle(){
+  const g=ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'#141b36');g.addColorStop(0.6,'#1f2c52');g.addColorStop(1,'#0b0e1a');
+  ctx.fillStyle=g;ctx.fillRect(0,0,VW,VH);
+  // stars
+  for(let i=0;i<90;i++){const sx=hash2(i,7)*VW, sy=hash2(i,13)*VH*0.6;ctx.fillStyle=`rgba(255,255,255,${0.3+hash2(i,3)*0.7})`;ctx.fillRect(sx,sy,2,2);}
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffe873';ctx.font='bold 64px Georgia';
+  ctx.fillText('S H A R D V A L E',VW/2,170);
+  ctx.fillStyle='#c9d6ff';ctx.font='italic 18px Georgia';
+  ctx.fillText('A tiny open world. Twelve fallen stars. One stubborn traveller.',VW/2,208);
+  ctx.font='16px Georgia';ctx.fillStyle='#e8edff';
+  ctx.fillText('Explore an island of five villages, winding roads, deep forests and high snow.',VW/2,268);
+  ctx.fillText('Talk to the folk, gather the Star Shards, beware the slimes — restore the Valeheart.',VW/2,294);
+  ctx.font='bold 20px Georgia';ctx.fillStyle='#ffd23e';
+  ctx.fillText('Press N — New Game',VW/2,368);
+  if(hasSave()){
+    ctx.fillText('Press C — Continue',VW/2,402);
+  }
+  ctx.font='13px Georgia';ctx.fillStyle='#8fa3d9';
+  ctx.fillText('WASD / Arrows move • E talk • SPACE sword • M map • P pause • Progress saves automatically',VW/2,470);
+}
+
+/* ---------- main loop ---------- */
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
